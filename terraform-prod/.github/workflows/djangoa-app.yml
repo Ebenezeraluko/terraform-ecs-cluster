@@ -1,0 +1,91 @@
+name: Deploy (ECS)
+on:
+  pull_request:
+    branches: [ prod ]
+  #workflow_dispatch: {}
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-west-2
+  PROJECT_NAME: memory-driver-backend
+  ENVIRONMENT: prod
+  ECS_CLUSTER: memory-driver-backend-prod-cluster
+  ECS_WEB_SERVICE: memory-driver-backend-prod-service
+  ECS_WORKER_SERVICE: memory-driver-backend-prod-worker-service
+  ECR_REPO_APP: memory-driver-backend-prod
+  ECR_REPO_NGINX: memory-driver-backend-prod-nginx
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Build and push images (app + nginx)
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          APP_IMAGE="$ECR_REGISTRY/${ECR_REPO_APP}"
+          NGINX_IMAGE="$ECR_REGISTRY/${ECR_REPO_NGINX}"
+          
+          # Build Django image (used by both web + worker tasks)
+          # Using root as build context
+          docker build \
+            -f ./core/deployment/Dockerfile \
+            -t app:${IMAGE_TAG} \
+            ./core
+
+          docker tag app:${IMAGE_TAG} ${APP_IMAGE}:${IMAGE_TAG}
+          docker tag app:${IMAGE_TAG} ${APP_IMAGE}:latest
+          
+          # Build nginx image
+          docker build \
+            -f ./core/deployment/nginx/Dockerfile \
+            -t nginx:${IMAGE_TAG} \
+            ./core
+          
+          docker tag nginx:${IMAGE_TAG} ${NGINX_IMAGE}:${IMAGE_TAG}
+          docker tag nginx:${IMAGE_TAG} ${NGINX_IMAGE}:latest
+          
+          docker push ${APP_IMAGE}:${IMAGE_TAG}
+          docker push ${APP_IMAGE}:latest
+          docker push ${NGINX_IMAGE}:${IMAGE_TAG}
+          docker push ${NGINX_IMAGE}:latest
+      
+      - name: Force new ECS deployment (web)
+        run: |
+          set -euo pipefail
+          aws ecs update-service \
+            --cluster "${ECS_CLUSTER}" \
+            --service "${ECS_WEB_SERVICE}" \
+            --force-new-deployment
+      
+      - name: Force new ECS deployment (worker)
+        run: |
+          set -euo pipefail
+          aws ecs update-service \
+            --cluster "${ECS_CLUSTER}" \
+            --service "${ECS_WORKER_SERVICE}" \
+            --force-new-deployment
+      
+      # - name: Wait for services to stabilize
+      #   run: |
+      #     set -euo pipefail
+      #     aws ecs wait services-stable \
+      #       --cluster "${ECS_CLUSTER}" \
+      #       --services "${ECS_WEB_SERVICE}" "${ECS_WORKER_SERVICE}"
